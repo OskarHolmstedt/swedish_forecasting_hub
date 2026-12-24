@@ -1,0 +1,216 @@
+name: Generate holmstedt-hybrid forecast
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "target-data/time-series.csv"
+  workflow_dispatch:
+    inputs:
+      reference_date:
+        description: "Optional Sunday reference date (YYYY-MM-DD)"
+        required: false
+        type: string
+
+concurrency:
+  group: holmstedt-hybrid-forecast
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  MODEL_ID: holmstedt-hybrid
+  MODEL_REPO: OskarHolmstedt/swedish-influenza-hybrid-model
+  BASE_BRANCH: main
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out forecast hub
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+
+      - name: Check out frozen holmstedt-hybrid model
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.MODEL_REPO }}
+          # The exact commit is saved with each round.
+          ref: main
+          path: external-model/holmstedt-hybrid
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            external-model/holmstedt-hybrid/requirements.txt
+            submission-validator/pyproject.toml
+
+      # The CPU-only PyTorch build avoids several gigabytes of GPU libraries.
+      - name: Install model and validator
+        run: |
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r external-model/holmstedt-hybrid/requirements.txt ./submission-validator
+
+      - name: Determine forecast round
+        id: round
+        env:
+          REQUESTED_REFERENCE_DATE: ${{ inputs.reference_date }}
+        run: |
+          python - <<'PY'
+          import csv
+          import os
+          from datetime import date, timedelta
+          from pathlib import Path
+
+          requested = os.environ.get("REQUESTED_REFERENCE_DATE", "").strip()
+          if requested:
+              reference = date.fromisoformat(requested)
+          else:
+              with Path("target-data/time-series.csv").open(encoding="utf-8-sig", newline="") as handle:
+                  latest = max(
+                      date.fromisoformat(row["target_end_date"])
+                      for row in csv.DictReader(handle)
+                      if row["status"] == "available" and row["value"].strip()
+                  )
+              reference = latest + timedelta(days=7)
+          if reference.weekday() != 6:
+              raise SystemExit("reference_date must be a Sunday")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
+              handle.write(f"reference_date={reference}\n")
+              handle.write(f"output=model-output/holmstedt-hybrid/{reference}-holmstedt-hybrid.csv\n")
+              handle.write(f"branch=automation/holmstedt-hybrid-{reference}\n")
+          PY
+
+      - name: Check for an existing submission and resume interrupted runs
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTPUT: ${{ steps.round.outputs.output }}
+          BRANCH: ${{ steps.round.outputs.branch }}
+        run: |
+          echo "HUB_DATA_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          if [ -f "$OUTPUT" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "$OUTPUT is already on $BASE_BRANCH; nothing to do."
+            exit 0
+          fi
+          state="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$BRANCH" --state all --json state --jq '.[0].state // ""')"
+          if [ "$state" = "OPEN" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "An open forecast PR already exists; nothing to do."
+            exit 0
+          fi
+          if [ -n "$state" ]; then
+            echo "A forecast PR was closed or merged; inspect it before retrying."
+            exit 1
+          fi
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+          heads="$(git ls-remote --heads origin "refs/heads/$BRANCH")"
+          if [ -n "$heads" ]; then
+            git fetch origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            git switch -c "$BRANCH" --track "origin/$BRANCH"
+            # Reuse the original CSV if the push succeeded but PR creation failed.
+            test -f "$OUTPUT"
+          else
+            git switch -c "$BRANCH"
+          fi
+
+      - name: Generate and validate forecast
+        if: steps.state.outputs.exists != 'true'
+        env:
+          REFERENCE_DATE: ${{ steps.round.outputs.reference_date }}
+          OUTPUT: ${{ steps.round.outputs.output }}
+        run: |
+          if [ ! -f "$OUTPUT" ]; then
+            python external-model/holmstedt-hybrid/run_model.py "$REFERENCE_DATE" holmstedt-hybrid \
+              --hub-root "$GITHUB_WORKSPACE" \
+              --output "$OUTPUT"
+          fi
+          validate-model-metadata model-metadata/holmstedt-hybrid.yml
+          validate-forecast-submission "$OUTPUT" \
+            --metadata-root model-metadata \
+            --submitted-at "$(date -Iseconds)" \
+            --require-all-locations
+
+      - name: Record model and input commits
+        if: steps.state.outputs.exists != 'true'
+        id: provenance
+        env:
+          OUTPUT: ${{ steps.round.outputs.output }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          output = os.environ["OUTPUT"]
+          tracked = subprocess.run(
+              ["git", "ls-files", "--error-unmatch", "--", output], capture_output=True
+          ).returncode == 0
+          if tracked:
+              # A recovered branch retains the commits used for the original forecast.
+              model_commit = git("log", "-1", "--format=%(trailers:key=Model-commit,valueonly)", "--", output)
+              hub_commit = git("log", "-1", "--format=%(trailers:key=Hub-data-commit,valueonly)", "--", output)
+          else:
+              model_commit = git("-C", "external-model/holmstedt-hybrid", "rev-parse", "HEAD")
+              hub_commit = os.environ["HUB_DATA_COMMIT"]
+          if not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (model_commit, hub_commit)):
+              raise SystemExit("Missing or invalid original model/input commit; inspect the forecast branch")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
+              handle.write(f"model_commit={model_commit}\n")
+              handle.write(f"hub_commit={hub_commit}\n")
+          PY
+
+      - name: Commit forecast CSV and open pull request
+        if: steps.state.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REFERENCE_DATE: ${{ steps.round.outputs.reference_date }}
+          OUTPUT: ${{ steps.round.outputs.output }}
+          BRANCH: ${{ steps.round.outputs.branch }}
+          MODEL_COMMIT: ${{ steps.provenance.outputs.model_commit }}
+          HUB_DATA_COMMIT: ${{ steps.provenance.outputs.hub_commit }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          commit = os.environ["MODEL_COMMIT"]
+          hub_commit = os.environ["HUB_DATA_COMMIT"]
+          reference = os.environ["REFERENCE_DATE"]
+          server = os.environ["GITHUB_SERVER_URL"]
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          (temporary / "holmstedt-hybrid-commit.txt").write_text(
+              f"Add holmstedt-hybrid forecast for {reference}\n\n"
+              f"Model-commit: {commit}\nHub-data-commit: {hub_commit}\n", encoding="utf-8"
+          )
+          body = (
+              f"Weekly influenza forecast for {reference}.\n\n"
+              f"Model: {server}/{os.environ['MODEL_REPO']}/commit/{commit}\n\n"
+              f"Hub input: {server}/{os.environ['GITHUB_REPOSITORY']}/commit/{hub_commit}\n\n"
+              "All three locations and horizons 0–3 passed the hub validator.\n"
+          )
+          (temporary / "holmstedt-hybrid-pr.md").write_text(body, encoding="utf-8")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$OUTPUT"
+          if ! git diff --cached --quiet; then
+            git commit --file "$RUNNER_TEMP/holmstedt-hybrid-commit.txt"
+          fi
+          git push origin "$BRANCH"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$BRANCH" \
+            --title "holmstedt-hybrid forecast for ${REFERENCE_DATE}" \
+            --body-file "$RUNNER_TEMP/holmstedt-hybrid-pr.md"
