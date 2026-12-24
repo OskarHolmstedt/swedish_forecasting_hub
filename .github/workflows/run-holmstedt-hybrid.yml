@@ -67,8 +67,12 @@ jobs:
           python - <<'PY'
           import csv
           import os
+          import sys
           from datetime import date, timedelta
           from pathlib import Path
+
+          sys.path.insert(0, "external-model/holmstedt-hybrid/src")
+          from flu_hybrid.forecast import weights_for
 
           requested = os.environ.get("REQUESTED_REFERENCE_DATE", "").strip()
           if requested:
@@ -83,13 +87,23 @@ jobs:
               reference = latest + timedelta(days=7)
           if reference.weekday() != 6:
               raise SystemExit("reference_date must be a Sunday")
+          try:
+              weights_for(reference)
+              skip = False
+          except FileNotFoundError:
+              # Data updates start before each season's weights are trained.
+              print(f"::notice title=No forecast for {reference}::"
+                    "holmstedt-hybrid has no trained weights for this season yet.")
+              skip = True
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
+              handle.write(f"skip={'true' if skip else 'false'}\n")
               handle.write(f"reference_date={reference}\n")
               handle.write(f"output=model-output/holmstedt-hybrid/{reference}-holmstedt-hybrid.csv\n")
               handle.write(f"branch=automation/holmstedt-hybrid-{reference}\n")
           PY
 
       - name: Check for an existing submission and resume interrupted runs
+        if: steps.round.outputs.skip != 'true'
         id: state
         env:
           GH_TOKEN: ${{ github.token }}
@@ -124,7 +138,7 @@ jobs:
           fi
 
       - name: Generate and validate forecast
-        if: steps.state.outputs.exists != 'true'
+        if: steps.state.outputs.exists == 'false'
         env:
           REFERENCE_DATE: ${{ steps.round.outputs.reference_date }}
           OUTPUT: ${{ steps.round.outputs.output }}
@@ -141,7 +155,7 @@ jobs:
             --require-all-locations
 
       - name: Record model and input commits
-        if: steps.state.outputs.exists != 'true'
+        if: steps.state.outputs.exists == 'false'
         id: provenance
         env:
           OUTPUT: ${{ steps.round.outputs.output }}
@@ -174,7 +188,7 @@ jobs:
           PY
 
       - name: Commit forecast CSV and open pull request
-        if: steps.state.outputs.exists != 'true'
+        if: steps.state.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           REFERENCE_DATE: ${{ steps.round.outputs.reference_date }}
