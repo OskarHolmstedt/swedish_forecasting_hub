@@ -2,9 +2,7 @@ name: Generate holmstedt-hybrid forecast
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "target-data/time-series.csv"
+    branches: [test/holmstedt-hybrid-automation-2]
   workflow_dispatch:
     inputs:
       reference_date:
@@ -23,7 +21,7 @@ permissions:
 env:
   MODEL_ID: holmstedt-hybrid
   MODEL_REPO: OskarHolmstedt/swedish-influenza-hybrid-model
-  BASE_BRANCH: main
+  BASE_BRANCH: test/holmstedt-hybrid-automation-2
 
 jobs:
   forecast:
